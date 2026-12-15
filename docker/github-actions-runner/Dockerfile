@@ -44,12 +44,14 @@ RUN apt-get update && \
     /actions-runner/bin/installdependencies.sh && \
     rm -rf /var/lib/apt/lists/*
 
-# Create non-root user; keep runner install and home read-only except per-job writable dirs
+# Jobs run as github; the entrypoint stays root so jobs can't read its token or outlive their job.
+# The sticky runner root lets github write its JIT config files but not rename root's bin/ or externals/.
 RUN useradd -m -s /bin/bash github && \
     chown -R root:root /actions-runner /home/github && \
     chmod 0555 /home/github && \
-    mkdir -p /actions-runner/_work /actions-runner/_diag && \
-    chown github:github /actions-runner/_work /actions-runner/_diag
+    chown root:github /actions-runner && \
+    chmod 1775 /actions-runner && \
+    install -d -o github -g github /actions-runner/_work /actions-runner/_diag
 
 COPY --chmod=0755 entrypoint.sh /entrypoint.sh
 
@@ -57,6 +59,5 @@ COPY --chmod=0755 entrypoint.sh /entrypoint.sh
 ENV ACTIONS_RUNNER_DISABLE_UPDATE=true
 
 WORKDIR /actions-runner
-USER github
 
 ENTRYPOINT ["/usr/bin/tini", "--", "/entrypoint.sh"]

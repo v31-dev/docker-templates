@@ -4,8 +4,8 @@ A Docker image for GitHub Actions self-hosted organization runners.
 
 ## Features
 
-- **Ephemeral Loop**: Registers a fresh single-use JIT runner per job internally without needing a Docker restart policy; kills leftover job processes and wipes `_work`, `_diag`, caches, `HOME`, and temp files after each job
-- **Hardened Non-root User**: Runs as `github` without `sudo`; runner binaries and `/home/github` are read-only, and `GITHUB_TOKEN` is stripped from job environments
+- **Ephemeral Loop**: Registers a fresh single-use JIT runner per job internally without needing a Docker restart policy; after each job kills every job process (detached ones included) and removes every file the job user owns (`_work`, `_diag`, caches, `HOME`, temp files)
+- **Hardened Job User**: Jobs run as `github` without `sudo` and with `no_new_privs`; the entrypoint that holds `GITHUB_TOKEN` runs as root, so jobs can't read the token from its environment or signal it, and runner binaries and `/home/github` are read-only
 - **Graceful Shutdown**: Handles `SIGTERM`/`SIGINT` cleanly and deletes idle registrations from GitHub
 - **Pre-installed Tools**: Python, Go, Node.js, npm, GitHub CLI (`gh`), and common utilities
 - **Lightweight**: Minimal footprint with only essential dependencies

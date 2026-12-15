@@ -38,24 +38,21 @@ log() {
   echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] $*"
 }
 
-reap_runner() {
+# kill(-1) from a github-owned shell signals every other github process at once, including ones a job detached
+kill_job_processes() {
+  setpriv --reuid=github --regid=github --clear-groups bash -c 'kill -KILL -1' 2>/dev/null || true
+}
+
+stop_runner() {
   local pid="$1"
-  local first_sig="${2:-TERM}"
-  local wait_ticks="${3:-20}"
-  [[ -z "$pid" ]] && return 0
-  if kill -0 -- -"$pid" 2>/dev/null; then
-    kill -"$first_sig" -- -"$pid" 2>/dev/null || true
-    for _ in $(seq 1 "$wait_ticks"); do
-      kill -0 -- -"$pid" 2>/dev/null || break
+  if [[ -n "$pid" ]]; then
+    kill -INT -- -"$pid" 2>/dev/null || true
+    for _ in $(seq 1 50); do
+      kill -0 "$pid" 2>/dev/null || break
       sleep 0.1
     done
   fi
-  if kill -0 -- -"$pid" 2>/dev/null; then
-    kill -TERM -- -"$pid" 2>/dev/null || true
-    sleep 0.5
-    kill -KILL -- -"$pid" 2>/dev/null || true
-  fi
-  wait "$pid" 2>/dev/null || true
+  kill_job_processes
 }
 
 delete_runner() {
@@ -69,18 +66,17 @@ delete_runner() {
     "${API_BASE}/${id}" >/dev/null 2>&1 || true
 }
 
+# Run only once no job process is left: removes everything github owns on the container's own filesystems
 clean_state() {
-  find /actions-runner/_work -mindepth 1 -delete 2>/dev/null || true
-  find /actions-runner/_diag -mindepth 1 -delete 2>/dev/null || true
-  [[ -n "$JOB_DIR" ]] && rm -rf "$JOB_DIR" 2>/dev/null || true
+  find / /dev/shm -xdev -user github -prune -exec rm -rf {} + 2>/dev/null || true
+  install -d -o github -g github /actions-runner/_work /actions-runner/_diag
   JOB_DIR=""
-  find /tmp /var/tmp /dev/shm -mindepth 1 -user "$(id -u)" -delete 2>/dev/null || true
 }
 
 on_signal() {
   STOPPING=1
   log "Shutdown requested; stopping runner..."
-  reap_runner "$RUNNER_PID" INT 50
+  stop_runner "$RUNNER_PID"
   delete_runner "$RUNNER_ID"
   clean_state
   exit 0
@@ -140,12 +136,14 @@ while (( STOPPING == 0 )); do
 
   JOB_DIR="$(mktemp -d /tmp/job-XXXXXX)"
   mkdir -p "$JOB_DIR/home" "$JOB_DIR/tmp" "$JOB_DIR/cache/pip" "$JOB_DIR/cache/go-build" "$JOB_DIR/cache/npm" "$JOB_DIR/go"
+  chown -R github:github "$JOB_DIR"
 
   log "Starting ephemeral runner ${runner_name} (id=${RUNNER_ID})"
   started_at="$(date +%s)"
 
-  # Run in its own session/process group with GITHUB_TOKEN removed from the job environment
-  setsid env -u GITHUB_TOKEN \
+  # The listener runs as github in its own session; run.sh is skipped because it always exits 0
+  setsid setpriv --reuid=github --regid=github --init-groups --no-new-privs \
+    env -u GITHUB_TOKEN \
     HOME="$JOB_DIR/home" \
     TMPDIR="$JOB_DIR/tmp" \
     XDG_CACHE_HOME="$JOB_DIR/cache" \
@@ -153,15 +151,14 @@ while (( STOPPING == 0 )); do
     GOPATH="$JOB_DIR/go" \
     GOCACHE="$JOB_DIR/cache/go-build" \
     npm_config_cache="$JOB_DIR/cache/npm" \
-    /actions-runner/run.sh --jitconfig "$JIT_CONFIG" &
+    /actions-runner/bin/Runner.Listener run --jitconfig "$JIT_CONFIG" &
   RUNNER_PID=$!
 
   rc=0
   wait "$RUNNER_PID" || rc=$?
   elapsed=$(( $(date +%s) - started_at ))
 
-  # Reap any stray child processes from the job before wiping workspace and temp files
-  reap_runner "$RUNNER_PID"
+  kill_job_processes
   RUNNER_PID=""
   (( STOPPING )) && break
 
@@ -176,7 +173,7 @@ while (( STOPPING == 0 )); do
   if (( rc != 0 && elapsed < 15 )); then
     rapid_failures=$(( rapid_failures + 1 ))
     if (( rapid_failures >= 5 )); then
-      log "Runner failed ${rapid_failures} times rapidly (check runner version or connectivity); exiting."
+      log "Runner failed ${rapid_failures} times rapidly (last exit=${rc}); exiting."
       exit 1
     fi
     interruptible_sleep $(( rapid_failures * 5 ))
